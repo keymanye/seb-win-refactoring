@@ -18,11 +18,12 @@ namespace SafeExamBrowser.Lockdown
 	public class AutoRestoreMechanism : IAutoRestoreMechanism
 	{
 		private readonly object @lock = new object();
+		private readonly object restoreLock = new object();
 
 		private IFeatureConfigurationBackup backup;
 		private ILogger logger;
 		private ISystemConfigurationUpdate systemConfigurationUpdate;
-		private bool running;
+		private object activeRun;
 		private int timeout_ms;
 
 		public AutoRestoreMechanism(
@@ -46,10 +47,12 @@ namespace SafeExamBrowser.Lockdown
 		{
 			lock (@lock)
 			{
-				if (!running)
+				if (activeRun == null)
 				{
-					running = true;
-					QueueAutoRestore(AutoRestore);
+					var run = new object();
+
+					activeRun = run;
+					QueueAutoRestore(() => AutoRestore(run), 0);
 					logger.Info("Started auto-restore mechanism.");
 				}
 				else
@@ -63,9 +66,9 @@ namespace SafeExamBrowser.Lockdown
 		{
 			lock (@lock)
 			{
-				if (running)
+				if (activeRun != null)
 				{
-					running = false;
+					activeRun = null;
 					logger.Info("Stopped auto-restore mechanism.");
 				}
 				else
@@ -75,56 +78,67 @@ namespace SafeExamBrowser.Lockdown
 			}
 		}
 
-		internal virtual void QueueAutoRestore(Action restore)
+		internal virtual void QueueAutoRestore(Action restore, int delay_ms)
 		{
-			Task.Run(restore);
-		}
-
-		private void AutoRestore()
-		{
-			if (IsStopped())
+			if (delay_ms == 0)
 			{
-				return;
-			}
-
-			var configurations = backup.GetAllConfigurations();
-
-			if (configurations.Any())
-			{
-				var success = TryRestoreAll(configurations);
-
-				if (success == true)
-				{
-					systemConfigurationUpdate.ExecuteAsync();
-				}
-				else if (success == false)
-				{
-					Task.Delay(timeout_ms).ContinueWith((_) => AutoRestore());
-				}
-				else
-				{
-					logger.Info("Auto-restore mechanism was aborted.");
-				}
+				Task.Run(restore);
 			}
 			else
 			{
-				lock (@lock)
+				Task.Delay(delay_ms).ContinueWith(_ => restore(), TaskScheduler.Default);
+			}
+		}
+
+		private void AutoRestore(object run)
+		{
+			// Let an in-flight restore finish updating the backup before the next run reads it.
+			lock (restoreLock)
+			{
+				if (!IsStopped(run))
 				{
-					running = false;
-					logger.Info("Nothing to restore, stopped auto-restore mechanism.");
+					RestoreConfigurations(run);
 				}
 			}
 		}
 
-		private bool IsStopped()
+		private void RestoreConfigurations(object run)
 		{
+			var configurations = backup.GetAllConfigurations();
+			var hasConfigurations = configurations.Any();
+			var success = hasConfigurations && TryRestoreAll(configurations, run);
+
 			lock (@lock)
 			{
-				return !running;
+				if (activeRun != run)
+				{
+					logger.Info("Auto-restore mechanism was aborted.");
+				}
+				else if (!hasConfigurations)
+				{
+					activeRun = null;
+					logger.Info("Nothing to restore, stopped auto-restore mechanism.");
+				}
+				else if (success)
+				{
+					systemConfigurationUpdate.ExecuteAsync();
+				}
+				else
+				{
+					QueueAutoRestore(() => AutoRestore(run), timeout_ms);
+				}
 			}
 		}
 
-		private bool? TryRestoreAll(IList<IFeatureConfiguration> configurations)
+		private bool IsStopped(object run)
+		{
+			lock (@lock)
+			{
+				return activeRun != run;
+			}
+		}
+
+		private bool TryRestoreAll(IList<IFeatureConfiguration> configurations, object run)
 		{
 			var restored = 0;
 
@@ -132,16 +146,14 @@ namespace SafeExamBrowser.Lockdown
 
 			foreach (var configuration in configurations)
 			{
-				var success = TryRestore(configuration);
-
-				if (success)
+				if (IsStopped(run))
 				{
-					restored++;
+					return false;
 				}
 
-				if (IsStopped())
+				if (TryRestore(configuration))
 				{
-					return null;
+					restored++;
 				}
 			}
 

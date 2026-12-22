@@ -168,6 +168,101 @@ namespace SafeExamBrowser.Lockdown.UnitTests
 		}
 
 		[TestMethod]
+		public void MustDiscardPendingRetryAfterRestart()
+		{
+			var configuration = new Mock<IFeatureConfiguration>();
+			var mechanism = new TestableAutoRestoreMechanism(backup.Object, logger.Object, systemConfigurationUpdate.Object);
+
+			backup.Setup(b => b.GetAllConfigurations()).Returns(new[] { configuration.Object });
+			configuration.SetupSequence(c => c.Restore()).Returns(false).Returns(true);
+
+			mechanism.Start();
+			mechanism.RunQueuedRestore();
+			mechanism.Stop();
+			mechanism.Start();
+			mechanism.RunQueuedRestore();
+
+			backup.Verify(b => b.GetAllConfigurations(), Times.Once);
+			configuration.Verify(c => c.Restore(), Times.Once);
+			systemConfigurationUpdate.Verify(u => u.ExecuteAsync(), Times.Never);
+
+			mechanism.RunQueuedRestore();
+
+			configuration.Verify(c => c.Restore(), Times.Exactly(2));
+			backup.Verify(b => b.Delete(configuration.Object), Times.Once);
+			systemConfigurationUpdate.Verify(u => u.ExecuteAsync(), Times.Once);
+		}
+
+		[TestMethod]
+		public void MustNotStopNewRunWhenPreviousBackupIsEmpty()
+		{
+			var mechanism = new TestableAutoRestoreMechanism(backup.Object, logger.Object, systemConfigurationUpdate.Object);
+
+			backup.SetupSequence(b => b.GetAllConfigurations()).Returns(() =>
+			{
+				mechanism.Stop();
+				mechanism.Start();
+
+				return Array.Empty<IFeatureConfiguration>();
+			}).Returns(Array.Empty<IFeatureConfiguration>());
+
+			mechanism.Start();
+			mechanism.RunQueuedRestore();
+			mechanism.RunQueuedRestore();
+
+			backup.Verify(b => b.GetAllConfigurations(), Times.Exactly(2));
+		}
+
+		[TestMethod]
+		public void MustDiscardPreviousConfigurationsWhenRestartedDuringRestore()
+		{
+			var first = new Mock<IFeatureConfiguration>();
+			var second = new Mock<IFeatureConfiguration>();
+			var mechanism = new TestableAutoRestoreMechanism(backup.Object, logger.Object, systemConfigurationUpdate.Object);
+
+			backup.Setup(b => b.GetAllConfigurations()).Returns(new[] { first.Object, second.Object });
+			first.Setup(c => c.Restore()).Callback(() =>
+			{
+				mechanism.Stop();
+				mechanism.Start();
+			}).Returns(true);
+			second.Setup(c => c.Restore()).Returns(true);
+
+			mechanism.Start();
+			mechanism.RunQueuedRestore();
+
+			first.Verify(c => c.Restore(), Times.Once);
+			second.Verify(c => c.Restore(), Times.Never);
+			systemConfigurationUpdate.Verify(u => u.ExecuteAsync(), Times.Never);
+
+			backup.Setup(b => b.GetAllConfigurations()).Returns(new[] { second.Object });
+			mechanism.RunQueuedRestore();
+
+			second.Verify(c => c.Restore(), Times.Once);
+			systemConfigurationUpdate.Verify(u => u.ExecuteAsync(), Times.Once);
+		}
+
+		[TestMethod]
+		public void MustNotUpdateSystemWhenRestartedDuringFinalRestore()
+		{
+			var configuration = new Mock<IFeatureConfiguration>();
+			var mechanism = new TestableAutoRestoreMechanism(backup.Object, logger.Object, systemConfigurationUpdate.Object);
+
+			backup.Setup(b => b.GetAllConfigurations()).Returns(new[] { configuration.Object });
+			configuration.Setup(c => c.Restore()).Callback(() =>
+			{
+				mechanism.Stop();
+				mechanism.Start();
+			}).Returns(true);
+
+			mechanism.Start();
+			mechanism.RunQueuedRestore();
+
+			backup.Verify(b => b.Delete(configuration.Object), Times.Once);
+			systemConfigurationUpdate.Verify(u => u.ExecuteAsync(), Times.Never);
+		}
+
+		[TestMethod]
 		public void MustValidateTimeout()
 		{
 			Assert.ThrowsExactly<ArgumentException>(() => new AutoRestoreMechanism(backup.Object, logger.Object, systemConfigurationUpdate.Object, new Random().Next(int.MinValue, -1)));
@@ -175,22 +270,22 @@ namespace SafeExamBrowser.Lockdown.UnitTests
 
 		private class TestableAutoRestoreMechanism : AutoRestoreMechanism
 		{
-			private Action queuedRestore;
+			private readonly Queue<Action> pending = new Queue<Action>();
 
 			internal TestableAutoRestoreMechanism(IFeatureConfigurationBackup backup, ILogger logger, ISystemConfigurationUpdate update)
-				: base(backup, logger, update, 0)
+				: base(backup, logger, update, 50)
 			{
 			}
 
-			internal override void QueueAutoRestore(Action restore)
+			internal override void QueueAutoRestore(Action restore, int delay_ms)
 			{
-				queuedRestore = restore;
+				pending.Enqueue(restore);
 			}
 
 			internal void RunQueuedRestore()
 			{
-				Assert.IsNotNull(queuedRestore);
-				queuedRestore();
+				Assert.IsTrue(pending.Count > 0);
+				pending.Dequeue()();
 			}
 		}
 	}
