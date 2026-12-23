@@ -48,13 +48,33 @@ namespace SafeExamBrowser.Configuration.UnitTests.Cryptography
 		}
 
 		[TestMethod]
+		public void ComputeBrowserExamKey_MustReuseKeyInitializedByAnotherCaller()
+		{
+			var key = "test-key";
+			var salt = new byte[] { 1, 2, 3 };
+
+			integrityModule.Setup(m => m.TryCalculateBrowserExamKey(It.IsAny<string>(), It.IsAny<string>(), out key)).Returns(true);
+			sut.CalculateBrowserExamKeyHash("configuration", salt, "https://www.safeexambrowser.org");
+
+			// Simulate a caller that missed the cache before another caller initialized it under the lock.
+			var result = new PrivateObject(sut).Invoke("ComputeBrowserExamKey", "configuration", salt);
+
+			Assert.AreEqual(key, result);
+			integrityModule.Verify(m => m.TryCalculateBrowserExamKey(It.IsAny<string>(), It.IsAny<string>(), out key), Times.Once);
+		}
+
+		[TestMethod]
 		public void MustAllowForConcurrentKeyHashCalculation()
 		{
+			var key = default(string);
+
 			Parallel.For(0, 1000, (_) =>
 			{
 				sut.CalculateBrowserExamKeyHash(default, default, "https://www.safeexambrowser.org");
 				sut.CalculateConfigurationKeyHash(default, "https://www.safeexambrowser.org");
 			});
+
+			integrityModule.Verify(m => m.TryCalculateBrowserExamKey(It.IsAny<string>(), It.IsAny<string>(), out key), Times.Once);
 		}
 	}
 }
